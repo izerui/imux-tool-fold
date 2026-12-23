@@ -1,0 +1,429 @@
+// imux-tool-fold（独立版）：在 Claude Code 的终端里，把每次工具调用画成一行。
+//
+// 工具调用从开始到做完始终只占一行：做了什么，行尾在跑时「…」，做完换成 ✓ / ✗ 加用时（写文件、改文件写改了几行）。
+// 同一轮里连着的几次调用（中间没有 Claude 说话）仍各占一行，用树形连线串起来（第一行圆点，后面 ├ / 最后一行 └）；Claude 一说话就另起一串。
+// 连线按会话记录算，会话重新打开后也一样。
+// 输出、出错原因都不显示，按 ctrl+o（Claude Code 的完整记录）或用 `--verbose` 时一律交回 Claude Code 原样画，什么都看得到。
+// 只改 Claude Code 自己终端界面里的画法；同一个会话在手机 App、桌面 App 等别的界面上照原样。
+// 模型还在写命令时先不画，免得先冒一行只有「Bash」的行。
+// 只改画法：命令怎么执行、模型读到什么、记录里存了什么都不变。子任务、提问、计划与确认照原样，并把前后的调用隔开。
+//
+// 语言：选项 `language`（`/config` 里可改，缺省 `auto` 按系统区域设置）决定行尾文案，并要求模型用这种语言写终端命令的用途说明
+// （折叠后那一行显示的就是它）。英文不加要求。
+//
+// 和 imux 的约定（imux 是 JetBrains 插件，内置了同源同名的 imux-tool-fold，两边代码各自维护）：
+//   - imux 开着折叠时，启动 Claude Code 用 `--plugin-dir` 带上它自己的那份。同名插件只加载先到的一份，`--plugin-dir` 的先到，
+//     所以这一份（装在用户这里的）在那个会话里根本不加载，不用做任何事。
+//   - imux 关了折叠时，不带自己那份，这一份就会被加载；imux 在它启动的每个 Claude Code 会话里都设环境变量 IMUX_TOOL_FOLD
+//     （on / off），这里看到有值就什么都不做（不画、不加提示词），imux 的开关说了算。
+//   - 两边都只认这一个变量：不要再加「会话里有 imux-tool-fold 就让位」之类按插件名的判断，同名之下认出的就是自己。
+// 版本：mod 自己问 Claude Code 的版本（`$.session.version()`，进程内的调用，不起进程），不到 fold.js 的 MIN_ENGINE 就什么都不改。
+// plugin.json 的 engines 写的是 2.1.352：独立版多用了 prompt.compose，只在 2.1.352 上实测过；更旧的版本装不上，不会加载失败。
+// 换会话不靠事件，由 [current] 比对会话 id 自己发现。
+// 这个文件只用纯 JavaScript 语法（也是合法的 TypeScript），元素用全局 `h` 拼，不写 JSX，方便在 Node 里用假的 `$` 直接跑。
+// Claude Code 要求钩子和用到 `$` 的函数都写在这个入口文件的顶层，所以状态也放在文件顶层。
+import {
+  charCount,
+  createRunLayout,
+  DETAIL_SEPARATOR,
+  descriptionGuidance,
+  engineSupported,
+  isFoldable,
+  parseTexts,
+  phaseOf,
+  resolveLanguage,
+  summarize,
+} from "./fold.js";
+
+/** 这个会话是不是由 imux 管（imux 启动的，不论它开没开折叠）：读不到环境变量按不是。 */
+async function imuxOwns($) {
+  try {
+    return Boolean(await $.env.get("IMUX_TOOL_FOLD"));
+  } catch {
+    return false;
+  }
+}
+
+/** register 收到的选项（`userConfig`），见 plugin.json。 */
+let options = Object.create(null);
+
+/**
+ * 这里要不要折叠：Claude Code 够新、且这个会话不归 imux 管。第一次问时查，之后用记下的结果。
+ * 查不到版本（接口没有、出错）按不能，照原样画。
+ */
+let engine = null;
+let engineOk = false;
+
+async function supported($) {
+  if (engine === null) {
+    engine = (async () => {
+      try {
+        engineOk = engineSupported((await $.session.version())?.version) && !(await imuxOwns($));
+      } catch {
+        engineOk = false;
+      }
+      return engineOk;
+    })();
+  }
+  return engine;
+}
+
+/** 每次调用的起止时刻（按 tool_use_id），画那一行时算用时。会话里调用多，只留最近这些。 */
+const timings = new Map();
+const MAX_TIMINGS = 500;
+
+let language = null;
+let texts = null;
+
+/** 这次用的语言，见 fold.js 的 resolveLanguage。 */
+async function languageOf($) {
+  if (language === null) {
+    let locale = "";
+    try {
+      locale = (await $.env.get("LC_ALL")) || (await $.env.get("LC_MESSAGES")) || (await $.env.get("LANG")) || "";
+    } catch {
+      // 读不到区域设置时用英文。
+    }
+    language = resolveLanguage(options.language, locale);
+  }
+  return language;
+}
+
+async function cwdOf($) {
+  const state = await current($);
+  if (state.cwd === null) state.cwd = (await $.session.cwd()) ?? "";
+  return state.cwd;
+}
+
+async function textsOf($) {
+  if (texts === null) texts = parseTexts(undefined, await languageOf($));
+  return texts;
+}
+
+function remember(id, timing) {
+  timings.set(id, timing);
+  if (timings.size > MAX_TIMINGS) timings.delete(timings.keys().next().value);
+}
+
+/** 这次调用的用时：从 Claude Code 收到调用到拿到结果（包括它前后跑的钩子）；没记到为 undefined。 */
+function durationOf(id) {
+  const timing = timings.get(id);
+  return timing && timing.end !== undefined ? timing.end - timing.start : undefined;
+}
+
+/**
+ * 插件的状态按各自的寿命分开放：
+ * - 跟着会话走的（连线、读记录到哪、找过的调用、插话、工程目录）放在 [session] 里，`/resume`、`/clear` 等换会话时整个换新（见 [current]）；
+ * - 跟着画面走的（是不是 ctrl+o 的完整记录）插件不记，每一行看自己身上的标记，见 [compact]；
+ * - 用时按调用 id 记在 [timings]，id 不会重复，不用分会话。
+ *
+ * 连着的几次调用用连线串起来：第一行圆点，后面的 ├，最后一行 └。谁和谁连成一串按会话记录算（见 fold.js 的 createRunLayout），
+ * 不看屏幕上画的顺序。记录先读一大段，之后只读最近的；有新的调用接上来时请 Claude Code 重画，让前一行从 └ 改成 ├。
+ * 会话打开时，Claude Code 在插件加载好之前就按原样画了历史记录；第一次读完记录后也重画一次，把那些行换成一行一行的样子。
+ */
+function newSession(id) {
+  return {
+    /** 这是哪个会话（`$.session.id()`）。 */
+    id,
+    layout: createRunLayout(),
+    /** 正在读记录（同一时刻只读一次）。 */
+    syncing: null,
+    /** 这个会话的记录完整读过一遍没有。 */
+    synced: false,
+    /** 正在读的时候又有人要读：读完再补读一遍。 */
+    again: false,
+    /** 记录里找过一次还没找到的调用（子任务里的调用不在主会话记录里）：不再为它读记录，等下一次调用开始时一起读。 */
+    looked: new Set(),
+    /** 用户在一轮中途插了话、还没有主会话的调用接在它后面：下一次主会话开始的调用另起一串。 */
+    interjected: false,
+    cwd: null,
+  };
+}
+
+let session = newSession(undefined);
+
+/**
+ * 当前会话的状态。同一个进程里换了会话（`/resume`、`/clear`、`/branch`、`/rewind` 等，它们不再发 session.start），
+ * 会话 id 跟着变：这时把状态整个换新，下一次读记录就按新会话完整读一遍、读回它存的插话断开点。
+ * 换会话后 Claude Code 会把新会话的历史重画一遍，画每一行时都经过这里，所以不用等下一次调用就能发现。
+ */
+async function current($) {
+  const id = await $.session.id();
+  if (session.id !== id) session = newSession(id);
+  return session;
+}
+
+/** 第一次读多少条（会话打开时的历史记录）；再早的调用记录里找不到，按单独一串画（圆点开头）。 */
+const FIRST_READ = 4096;
+/** 之后每次读最近多少条：这一格式会自动往前补到一条用户发的话，正在进行的这一轮总能读全。 */
+const RECENT_READ = 40;
+const MAX_LOOKED = 2000;
+
+/**
+ * 读当前会话最近的记录，重算连线。有调用的开头变了、或第一次读完时请 Claude Code 重画。读到一半换了会话，结果只落在旧会话上。
+ * 同一时刻只读一次；读的过程中又有人要读（新的调用已经开始，正在读的那次可能读不到它），读完再补读一遍，直到没人再要。
+ * 等着的人拿到的是补读之后的结果——只复用正在读的那次，新开始的调用会一直按单独一串画，这一轮结束就错着留下。
+ */
+async function sync($) {
+  const state = await current($);
+  if (state.syncing) {
+    state.again = true;
+    return state.syncing;
+  }
+  state.syncing = (async () => {
+    try {
+      do {
+        state.again = false;
+        if (!state.synced) for (const id of await savedBreaks($, state.id)) state.layout.breakBefore(id);
+        const messages = await $.session.messages({ as: "api", last: state.synced ? RECENT_READ : FIRST_READ });
+        if (state !== session) return;
+        const changed = state.layout.apply(messages);
+        if (changed || !state.synced) {
+          state.synced = true;
+          $.ui.invalidate("ui.render");
+        }
+      } while (state.again);
+    } catch {
+      // 读不到记录时照旧画，只是连线可能不全。
+    } finally {
+      state.syncing = null;
+    }
+  })();
+  return state.syncing;
+}
+
+/** 这次调用那一行开头画什么；记录里还没有它就读一次最近的记录。还是没有（子任务里的调用）按单独一串画（圆点开头）。 */
+async function leadOf($, id) {
+  const state = await current($);
+  let lead = state.layout.lead(id);
+  if (lead === undefined && !state.looked.has(id)) {
+    state.looked.add(id);
+    if (state.looked.size > MAX_LOOKED) state.looked.delete(state.looked.values().next().value);
+    await sync($);
+    lead = state.layout.lead(id);
+  }
+  return lead === "middle" ? MIDDLE : lead === "last" ? LAST : "";
+}
+
+const BULLET = "⏺ ";
+const MIDDLE = "├ ";
+const LAST = "└ ";
+const COLORS = { ok: "success", failed: "error", interrupted: "warning", background: "suggestion" };
+/**
+ * 整行文字的颜色：主题里最淡的那级灰（`subtle`），比 Claude 的回复和它自己的次要文字（`dimColor`）都弱一档，
+ * 工具调用退到背景里，不和回复抢眼。用主题的名字而不写死颜色：Claude Code 按用户选的明暗主题各给一种
+ * （暗色主题是偏暗的灰，亮色主题是偏浅的灰），切换主题跟着变。
+ */
+const ROW_COLOR = "subtle";
+/**
+ * 一行最多占终端宽度的几成：放不下时这一行提前截断，右边空出一截，不把文字一直挤到终端的最右边。
+ * 按比例而不是固定留几格：窄的终端留得少，宽的留得多。这一行写多长只由它定，文字本身不再按字数截。
+ */
+const ROW_SHARE = 0.8;
+
+/**
+ * 这一行最多几格：终端宽度（`e.viewport.columns`，终端变宽变窄时 Claude Code 会重画）的 [ROW_SHARE]，取整。
+ * 不给 Box 写 `width: "80%"`：Claude Code 的排版按装这一行的那个框算百分比，那个框又按内容定宽，
+ * 结果一行只剩半截（真机：90 格的终端里一行只画到 47 格）。不知道终端多宽时不限，交给终端自己截。
+ */
+function rowWidth(e) {
+  const columns = e.viewport?.columns;
+  return typeof columns === "number" && columns > 0 ? Math.floor(columns * ROW_SHARE) : undefined;
+}
+/**
+ * 终端放不下时命令至少留几格（连前面的「 · 」）：说明再长也要看得到命令是哪一条（`rm -rf`、`git push --force` 藏不住）。
+ * 命令本来更短时只留它要的。
+ */
+const DETAIL_MIN_COLUMNS = 23;
+/**
+ * 命令那段收缩的权重，大于说明的 1：放不下时主要由命令先让，让到 [DETAIL_MIN_COLUMNS] 再截说明。
+ * 两段按「权重 × 自身长度」分摊要截掉的部分，权重一样时短说明会被长命令挤没。
+ */
+const DETAIL_SHRINK = 20;
+
+/**
+ * 命令那段怎么让位：本来就不比 [DETAIL_MIN_COLUMNS] 长的不让（整段留着）；更长的先让、让到 [DETAIL_MIN_COLUMNS] 为止。
+ * 短命令不用「最小宽度 = 自身长度」来表达不让：Claude Code 的排版在它卡到最小宽度时把多出来的截法摊错，
+ * 说明被多截一大截、右边空着（真机：`└ List the files in this directo… · ls  ✓ 50ms`，终端 90 格）。
+ */
+function detailBox(detail) {
+  return charCount(detail) <= DETAIL_MIN_COLUMNS ? { flexShrink: 0 } : { flexShrink: DETAIL_SHRINK, minWidth: DETAIL_MIN_COLUMNS };
+}
+
+/**
+ * 那一行：开头的圆点或连线、做了什么（终端命令有说明时分成说明和命令两段）、行尾的状态。整行最多 [width] 格（见 [rowWidth]），
+ * 放不下时截「做了什么」，行尾的状态总留着：有命令那段时先截命令、至少留 [DETAIL_MIN_COLUMNS] 格，再截说明。
+ * 文字（连线、做了什么、跟在后面的命令开头、行尾用时和状态）不论做没做完一律 [ROW_COLOR]；只留两处颜色报信：
+ * 圆点和行尾记号（✓ 绿、✗ 红、已中断黄、转到后台 ↗ 蓝，没做完灰），以及失败的退出码红色。
+ * [lead] 为空时画圆点（一串的第一行），否则画这段连线。
+ */
+function oneLine(Box, Text, line, lead, width) {
+  const pending = line.state === "pending";
+  const detail = line.detail ? DETAIL_SEPARATOR + line.detail : "";
+  const bullet = lead ? h(Text, { color: ROW_COLOR }, lead) : h(Text, { color: COLORS[line.state], dimColor: pending }, BULLET);
+  const tail =
+    line.mark || line.status
+      ? h(
+          Text,
+          {},
+          "  ",
+          line.mark ? h(Text, { color: COLORS[line.state], dimColor: pending }, line.mark + (line.status ? " " : "")) : "",
+          line.status ? h(Text, { color: line.state === "failed" ? "error" : ROW_COLOR }, line.status) : "",
+        )
+      : null;
+  return h(
+    Box,
+    { flexDirection: "row", width, marginTop: lead ? 0 : 1 },
+    h(Box, { flexShrink: 0 }, bullet),
+    h(Box, { flexShrink: 1 }, h(Text, { color: ROW_COLOR, wrap: "truncate-end" }, line.label)),
+    detail ? h(Box, detailBox(detail), h(Text, { color: ROW_COLOR, wrap: "truncate-end" }, detail)) : null,
+    tail ? h(Box, { flexShrink: 0 }, tail) : null,
+  );
+}
+
+/** 一次调用一行，开头按在这一串里的位置画圆点、├ 或 └。 */
+async function draw($, e, id, line) {
+  const { Box, Text } = $.ui.resolve(e);
+  return oneLine(Box, Text, line, await leadOf($, id), rowWidth(e));
+}
+
+/**
+ * 这一处要不要画成一行：只在 Claude Code 的终端界面里，不在 ctrl+o 的完整记录（或 `--verbose`）里。
+ * 每一行看自己身上的 `isExpanded`，插件不记「现在是哪种画面」：ctrl+o 期间原来的画面也在后台重画（实测 2.1.352），
+ * 两个画面交替问同一行，记在插件里的画面状态一定会串。
+ */
+function compact(e) {
+  return e.surface === "terminal" && e.props.isExpanded !== true;
+}
+
+/**
+ * 插话后另起一串的那些调用，按会话存下来（`$.store` 跨会话、跨终端保留）：插话不在会话记录里，会话重新打开时屏幕上照样有那一行，
+ * 不存的话连线又会从它上面穿过去。
+ * 每个会话一个键，各写各的：所有会话放在一个键里时，两个终端同时保存，后写的会把先写的整份冲掉。
+ * 同一个键用按版本写入（`ifVersion`），写时发现被别人改过就重读、合并再写。
+ * 每个会话最多 [MAX_SAVED_BREAKS] 个；只留最近建的 [MAX_SAVED_SESSIONS] 个会话的键，多了删最早的。
+ */
+const BREAKS_PREFIX = "breaks:";
+const MAX_SAVED_SESSIONS = 30;
+const MAX_SAVED_BREAKS = 200;
+const MAX_WRITE_TRIES = 3;
+
+function idsIn(value) {
+  return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
+}
+
+async function savedBreaks($, sessionId) {
+  try {
+    return idsIn(await $.store.get(BREAKS_PREFIX + sessionId));
+  } catch {
+    return [];
+  }
+}
+
+async function saveBreak($, sessionId, id) {
+  try {
+    const key = BREAKS_PREFIX + sessionId;
+    for (let i = 0; i < MAX_WRITE_TRIES; i++) {
+      const held = await $.store.get(key, { isVersioned: true });
+      const ids = idsIn(held.value);
+      if (ids.includes(id)) return;
+      const { isSet } = await $.store.set(key, ids.concat(id).slice(-MAX_SAVED_BREAKS), { ifVersion: held.version });
+      if (isSet) break;
+    }
+    const keys = (await $.store.keys()).filter((k) => k.startsWith(BREAKS_PREFIX));
+    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_SAVED_SESSIONS))) await $.store.delete(old);
+  } catch {
+    // 存不下只影响会话重新打开后插话那一处的连线。
+  }
+}
+
+export const register = (on, opts) => {
+  options = opts ?? {};
+  // 进程里第一个会话开始（包括带着 --resume 打开）：查一次版本；能折叠就读一遍记录，算好连线后重画，
+  // 把插件加载好之前按原样画的历史记录换掉。
+  on("session.start", async ($, e, next) => {
+    const result = await next(e);
+    if (await supported($)) await sync($);
+    return result;
+  });
+
+  on("tool.call", async ($, e, next) => {
+    const id = e.tool_use_id;
+    // 只看 session.start 时记下的版本结果，不在这里等：调用不能因为插件慢一拍。
+    if (!id || !engineOk) return next(e);
+    const start = await $.clock.now();
+    remember(id, { start });
+    const state = await current($);
+    // 插话只由主会话的调用认领：子任务（带 agentId）的调用不在主会话的连线里，认领了插话那一处照样连着。
+    if (state.interjected && e.agentId === undefined) {
+      state.interjected = false;
+      state.layout.breakBefore(id);
+      saveBreak($, state.id, id);
+    }
+    // 新的调用开始了：读一次记录，让它接上前一串（前一行从 └ 改成 ├）。不等它读完，调用照常进行。
+    sync($);
+    try {
+      return await next(e);
+    } finally {
+      remember(id, { start, end: await $.clock.now() });
+    }
+  });
+
+  // 用户在一轮中途插的话：屏幕上单独一行，会话记录里却没有，在这里记下，让插话后开始的第一次调用另起一串。
+  // 只认一轮正在跑时提交的（带着那一轮的 `turnId`）；空闲时提交的话开始新的一轮，记录里有，不用记。
+  // 等这句话真的交进去了（返回里没有 `drop`：没被别的钩子或 Claude Code 拒收）才记，拒收的话屏幕上没有那一行。
+  on("prompt.submit", async ($, e, next) => {
+    if (!engineOk) return next(e);
+    const state = await current($);
+    const result = await next(e);
+    const entered = !(result && typeof result === "object" && "drop" in result && result.drop !== undefined);
+    if (entered && typeof e.turnId === "string" && e.isMeta !== true && e.command === undefined) state.interjected = true;
+    return result;
+  });
+
+  // 要求模型用所选语言写终端命令的用途说明：折叠后那一行显示的就是它。英文、不归这里管、版本不够时不加。
+  on("prompt.compose", async ($, e, next) => {
+    const result = await next(e);
+    if (!(await supported($))) return result;
+    const text = descriptionGuidance(await languageOf($));
+    if (!text || !result || !Array.isArray(result.sections)) return result;
+    return { ...result, sections: [...result.sections, { id: "imux-tool-fold:description-language", text, scope: "session" }] };
+  });
+
+  on("ui.render", { component: "ToolUse" }, async ($, e, next) => {
+    const props = e.props;
+    const id = props.tool_use_id;
+    // 子任务、提问、计划等照原样（它们在记录里把前后的调用隔开）。
+    if (!compact(e) || !isFoldable(props.tool) || !(await supported($))) return next(e);
+    const { Box } = $.ui.resolve(e);
+    // 模型还在写命令（命令、路径还空着）：先不画，写好了再出现，不先冒一行只有「Bash」的行。
+    if (!id || phaseOf(props) === "writing") return h(Box, {});
+    const t = await textsOf($);
+    return draw($, e, id, summarize(props, durationOf(id), t, await cwdOf($)));
+  });
+
+  // Claude Code 自己合成一行的那组调用（「Called some_mcp」「Read 3 files」）：拆开，每次调用各占一行，和前后的调用串在一起。
+  // 由插件自己画，不请 Claude Code 展开：展开出来的行也标着 `isExpanded`，和完整记录里的分不开，得在插件里记画面状态（见 [compact]）。
+  // 组里夹着的别的内容（回忆起的记忆、钩子耗时等）和输出一样，在折叠时不显示，ctrl+o 看得到。
+  on("ui.render", { component: "ToolGroup" }, async ($, e, next) => {
+    const calls = Array.isArray(e.props.calls) ? e.props.calls : [];
+    if (!compact(e) || calls.length === 0 || !(await supported($))) return next(e);
+    const t = await textsOf($);
+    const dir = await cwdOf($);
+    const { Box } = $.ui.resolve(e);
+    const rows = [];
+    for (const call of calls) {
+      if (!call.tool_use_id || phaseOf(call) === "writing") continue;
+      rows.push(await draw($, e, call.tool_use_id, summarize(call, durationOf(call.tool_use_id), t, dir)));
+    }
+    if (rows.length === 0) return h(Box, {});
+    return rows.length === 1 ? rows[0] : h(Box, { flexDirection: "column" }, ...rows);
+  });
+
+  // 结果块：折叠时不画；展开时照 Claude Code 原样。
+  on("ui.render", { component: "ToolResult" }, async ($, e, next) => {
+    if (!compact(e) || !isFoldable(e.props.tool) || !(await supported($))) return next(e);
+    const { Box } = $.ui.resolve(e);
+    return h(Box, {});
+  });
+};

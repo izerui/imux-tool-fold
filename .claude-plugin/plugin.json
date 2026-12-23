@@ -1,0 +1,35 @@
+{
+  "name": "imux-tool-fold",
+  "version": "1.0.0",
+  "description": "Draws each tool call in the Claude Code terminal as one line from start to finish (… while running, then ✓ or ✗ with the time taken) and joins calls in a row with tree lines; output is hidden, ctrl+o shows everything as Claude Code draws it.",
+  "author": {
+    "name": "izerui"
+  },
+  "homepage": "https://github.com/izerui/imux-tool-fold",
+  "repository": "https://github.com/izerui/imux-tool-fold",
+  "license": "Apache-2.0",
+  "engines": {
+    "claude-code": ">=2.1.352"
+  },
+  "userConfig": {
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "Language of the status words and of the command descriptions Claude writes. auto follows the system locale (LANG).",
+      "default": "auto",
+      "options": [
+        "auto",
+        "en",
+        "zh-CN",
+        "zh-TW",
+        "ja",
+        "ko",
+        "de",
+        "es",
+        "fr",
+        "pt-BR",
+        "ru"
+      ]
+    }
+  }
+}

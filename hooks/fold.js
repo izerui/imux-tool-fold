@@ -1,0 +1,508 @@
+// imux-tool-fold（独立版）的纯函数：不碰 `$`，在 Node 里也能直接测试。
+// 一次工具调用从开始到做完都只占一行：做了什么、成功与否、用了多久；输出、出错原因按 ctrl+o 看。
+// 这份代码源自 imux（JetBrains 插件）内置的 imux-tool-fold，两边各自维护（同名）；兼容约定见 register.ts 开头。
+
+/**
+ * 「做了什么」最多交给终端多少个字：不是显示的长度。显示多长由终端宽度定（一行最多占终端宽度的几成，见 register.ts 的
+ * `ROW_SHARE`），放不下时终端按实际显示宽度截（一个汉字两格）。这里只是不把几万字的 heredoc 整段塞进每一次重画，
+ * 远超任何终端的宽度，平常碰不到。
+ */
+const MAX_TEXT_CHARS = 500;
+const MAX_ARG_CHARS = 40;
+
+/** 文案的英文缺省值，`{n}` 换成数字。其他语言见 [TRANSLATIONS]。 */
+export const DEFAULT_TEXTS = Object.freeze({
+  failed: "failed",
+  exitCode: "exit {n}",
+  interrupted: "interrupted",
+  background: "in background",
+  timedOut: "timed out, in background",
+});
+
+/**
+ * 各语言的文案和语言名（给模型的「命令说明用哪种语言写」用）。键是 mod 选项 `language` 的取值。
+ * 译文与 imux 界面的同名文案一致。
+ */
+export const TRANSLATIONS = Object.freeze({
+  en: { name: "English", texts: DEFAULT_TEXTS },
+  "zh-CN": {
+    name: "简体中文",
+    texts: { failed: "失败", exitCode: "退出码 {n}", interrupted: "已中断", background: "转到后台", timedOut: "超时，转到后台" },
+  },
+  "zh-TW": {
+    name: "繁體中文",
+    texts: { failed: "失敗", exitCode: "結束碼 {n}", interrupted: "已中斷", background: "轉到背景", timedOut: "逾時，轉到背景" },
+  },
+  ja: {
+    name: "Japanese",
+    texts: { failed: "失敗", exitCode: "終了コード {n}", interrupted: "中断", background: "バックグラウンドへ", timedOut: "タイムアウト、バックグラウンドへ" },
+  },
+  ko: {
+    name: "Korean",
+    texts: { failed: "실패", exitCode: "종료 코드 {n}", interrupted: "중단됨", background: "백그라운드로 전환", timedOut: "시간 초과, 백그라운드로 전환" },
+  },
+  de: {
+    name: "German",
+    texts: { failed: "fehlgeschlagen", exitCode: "Exit-Code {n}", interrupted: "abgebrochen", background: "im Hintergrund", timedOut: "Zeitlimit, im Hintergrund" },
+  },
+  es: {
+    name: "Spanish",
+    texts: { failed: "falló", exitCode: "código de salida {n}", interrupted: "interrumpido", background: "en segundo plano", timedOut: "tiempo agotado, en segundo plano" },
+  },
+  fr: {
+    name: "French",
+    texts: { failed: "échec", exitCode: "code de sortie {n}", interrupted: "interrompu", background: "en arrière-plan", timedOut: "délai dépassé, en arrière-plan" },
+  },
+  "pt-BR": {
+    name: "Brazilian Portuguese",
+    texts: { failed: "falhou", exitCode: "código de saída {n}", interrupted: "interrompido", background: "em segundo plano", timedOut: "tempo esgotado, em segundo plano" },
+  },
+  ru: {
+    name: "Russian",
+    texts: { failed: "ошибка", exitCode: "код выхода {n}", interrupted: "прервано", background: "в фоне", timedOut: "время истекло, в фоне" },
+  },
+});
+
+/**
+ * 这次用哪种语言：选项 `language` 是 [TRANSLATIONS] 里的一种就用它；`auto`（缺省）或认不出时，
+ * 按系统的区域设置（`LC_ALL` → `LC_MESSAGES` → `LANG`，如 `zh_CN.UTF-8`）猜，猜不出用英文。
+ * 繁体按 `zh_TW` / `zh_HK` / `zh_Hant` 认，其余中文按简体。
+ */
+export function resolveLanguage(option, locale) {
+  if (typeof option === "string" && option !== "auto" && Object.hasOwn(TRANSLATIONS, option)) return option;
+  const text = typeof locale === "string" ? locale.trim() : "";
+  const m = /^([a-zA-Z]{2,3})(?:[_-]([a-zA-Z]{2,4}))?/.exec(text);
+  if (!m) return "en";
+  const lang = m[1].toLowerCase();
+  const region = (m[2] ?? "").toLowerCase();
+  if (lang === "zh") return region === "tw" || region === "hk" || region === "mo" || region === "hant" ? "zh-TW" : "zh-CN";
+  if (lang === "pt") return "pt-BR";
+  return Object.hasOwn(TRANSLATIONS, lang) ? lang : "en";
+}
+
+/**
+ * 给模型的一段系统提示：终端命令的用途说明（工具参数 `description`）用这种语言写。折叠后那一行显示的就是这句说明。
+ * 英文不加：模型缺省就用英文写。
+ */
+export function descriptionGuidance(language) {
+  if (language === "en" || !Object.hasOwn(TRANSLATIONS, language)) return undefined;
+  if (language === "zh-CN" || language === "zh-TW") {
+    return (
+      "## 命令说明\n\n调用终端命令工具时，description 参数（这条命令的用途说明）用" +
+      TRANSLATIONS[language].name +
+      "写，一句简短的话说清在做什么；用户在终端里看到的就是这句话。命令本身照常写。"
+    );
+  }
+  return (
+    "## Command descriptions\n\nWhen you call a shell command tool, write its description parameter (what the command is for) in " +
+    TRANSLATIONS[language].name +
+    ", as one short sentence; it is what the user sees in the terminal. Write the command itself as usual."
+  );
+}
+
+/**
+ * 译文：先取 [language] 的，再用 JSON 串 [json] 里的逐键覆盖（格式同 imux 的 `IMUX_TOOL_FOLD_TEXTS`）。独立版现在只传语言、
+ * [json] 为空；保留这个参数是为了和 imux 那份的同名函数对得上，以后两边对照着改。不是 JSON、不是对象、值不是字符串的一律忽略。
+ */
+export function parseTexts(json, language = "en") {
+  const texts = { ...DEFAULT_TEXTS, ...(TRANSLATIONS[language]?.texts ?? {}) };
+  if (typeof json !== "string" || json === "") return texts;
+  let value;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return texts;
+  }
+  if (value === null || typeof value !== "object") return texts;
+  for (const key of Object.keys(DEFAULT_TEXTS)) {
+    if (typeof value[key] === "string" && value[key] !== "") texts[key] = value[key];
+  }
+  return texts;
+}
+
+/**
+ * 能折叠的最低 Claude Code 版本。2.1.286 起 Claude Code 默认加载 mod，但读会话记录时「只读最近几条」（`last`）
+ * 这个参数要到更新的版本才认：实测 2.1.287、2.1.318 一读就出错，画不出连线；2.1.327 完全正常（中间的版本没测）。
+ * 更早的版本不认的话 mod 照样加载，只是什么都不改，照 Claude Code 原样画。
+ */
+export const MIN_ENGINE = "2.1.327";
+
+/** [version]（`$.session.version()` 里的 `version`，如 "2.1.352"）是否不低于 [MIN_ENGINE]；看不懂的一律算不够。 */
+export function engineSupported(version) {
+  const parts = (v) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(typeof v === "string" ? v.trim() : "");
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const have = parts(version);
+  const need = parts(MIN_ENGINE);
+  if (!have || !need) return false;
+  for (let i = 0; i < 3; i++) if (have[i] !== need[i]) return have[i] > need[i];
+  return true;
+}
+
+function fill(template, n) {
+  return template.replace("{n}", String(n));
+}
+
+/** 终端命令：Windows 上 Claude Code 用 PowerShell。 */
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+/** 写文件、改文件：做完写「Write 路径  ✓ +100」，改动内容按 ctrl+o 看。 */
+const FILE_TOOLS = new Set(["Write", "Edit", "NotebookEdit"]);
+
+/** 只读的查看类工具：单独出现时也画成一行，好和前后的调用并成一行。 */
+const LOOKUP_TOOLS = new Set(["Read", "Grep", "Glob", "LSP", "WebFetch", "WebSearch", "ToolSearch"]);
+
+/**
+ * 折叠哪些工具：终端命令、写文件改文件、MCP 工具、读文件和搜索。
+ * 子任务、提问、计划、确认等要人看或要人答的照原样，并且把前后的调用隔开。
+ */
+export function isFoldable(tool) {
+  return SHELL_TOOLS.has(tool) || FILE_TOOLS.has(tool) || LOOKUP_TOOLS.has(tool) || isMcp(tool);
+}
+
+function isMcp(tool) {
+  return typeof tool === "string" && tool.startsWith("mcp__");
+}
+
+/**
+ * 文件路径：在工程目录 [cwd] 里的写相对路径，否则照原样。按整段目录比，`/work/app` 不会把 `/work/app-old/key` 当成自己里面的
+ * （只比前缀时显示成「-old/key」）；`/` 和 Windows 的 `\` 都认作分隔符。
+ */
+function shownPath(path, cwd) {
+  const text = String(path ?? "");
+  const root = String(cwd ?? "").replace(/[\\/]+$/, "");
+  if (root === "" || !text.startsWith(root)) return text;
+  const rest = text.slice(root.length);
+  if (!/^[\\/]/.test(rest)) return text;
+  const inside = rest.replace(/^[\\/]+/, "");
+  return inside === "" ? text : inside;
+}
+
+function filePathOf(input) {
+  return input.file_path ?? input.notebook_path ?? "";
+}
+
+/**
+ * 写文件、改文件新增和删除了几行（`+12 −3`），按 Claude Code 存的改动块数。新建文件（结果明说 `type: "create"`）按内容行数算新增，
+ * 空文件不算行。覆盖已有文件时改动块可能是空的（内容没变、比对超时、原文件太大），这时说不出改了几行，为空——不当成新建、把整个文件算成新增。
+ */
+export function changeOf(tool, input, output) {
+  if (!FILE_TOOLS.has(tool) || output === null || typeof output !== "object") return "";
+  let added = 0;
+  let removed = 0;
+  const patch = Array.isArray(output.structuredPatch) ? output.structuredPatch : [];
+  for (const hunk of patch) {
+    for (const line of Array.isArray(hunk?.lines) ? hunk.lines : []) {
+      if (typeof line !== "string") continue;
+      if (line.startsWith("+")) added += 1;
+      else if (line.startsWith("-")) removed += 1;
+    }
+  }
+  if (patch.length === 0 && tool === "Write" && output.type === "create" && typeof output.content === "string") {
+    added = lineCount(output.content);
+  }
+  if (added === 0 && removed === 0) return "";
+  return removed === 0 ? `+${added}` : `+${added} −${removed}`;
+}
+
+/** 文字有几行：空的为 0，末尾的换行不多算一行。 */
+function lineCount(text) {
+  if (text === "") return 0;
+  return text.replace(/\r?\n$/, "").split(/\r?\n/).length;
+}
+
+/**
+ * 有几个字：按字符（Unicode 码点）数，不按 JavaScript 的 `length`（UTF-16 单元）。表情等一个字占两个单元，
+ * 按单元数会把它算成两个字，截断时还可能切在中间，剩下半个字画成乱码。
+ */
+export function charCount(text) {
+  return Array.from(text).length;
+}
+
+/**
+ * 超过 [max] 个字时截到 max − 1 个字再加「…」，按字切，不切半个字。
+ * 末尾若剩下把前后几个字连成一个图形的记号（零宽连接符、变体选择符），一并去掉：👨‍👩‍👧 切在中间时留下 👨，不留一个连到空处的记号。
+ * 不用 `Intl.Segmenter` 按整个图形切：mod 的运行环境没写明有 `Intl`。
+ */
+function clip(text, max) {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  const kept = chars.slice(0, max - 1);
+  while (kept.length > 0 && /^[\u200d\ufe0e\ufe0f]$/.test(kept[kept.length - 1])) kept.pop();
+  return kept.join("") + "…";
+}
+
+function shortValue(value) {
+  if (typeof value === "string") return JSON.stringify(clip(value.replace(/\s+/g, " ").trim(), MAX_ARG_CHARS));
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null || value === undefined) return String(value);
+  return Array.isArray(value) ? "[…]" : "{…}";
+}
+
+/** 多行命令在一行里各行之间的记号：只看第一行常常看不出在做什么（`python3 -c "`、`cat <<EOF`）。 */
+export const LINE_BREAK = " ⏎ ";
+
+/**
+ * 这一行写的「做了什么」。
+ * - 写文件、改文件：工具名加路径（工程目录里的写相对路径）；
+ * - 终端命令：写 Claude 给这条命令写的用途说明（`description`，如「Run full test suite」），一眼看懂；命令另由 [detailOf]
+ *   跟在后面，实际跑了什么照样看得见。没写说明时写命令本身（见 [commandText]）。终端放不下时截掉多少由画的一侧定。
+ *   Claude 先写命令、再写说明，说明写出来之前的那一瞬先显示命令；
+ * - MCP 工具：`服务 · 工具` 加前两个参数（`mcp__idea__search_symbol` → `idea · search_symbol q="Foo"`）。
+ */
+export function labelOf(tool, input, cwd) {
+  const args = input !== null && typeof input === "object" ? input : {};
+  if (FILE_TOOLS.has(tool)) {
+    const path = filePathOf(args);
+    return path ? `${tool} ${shownPath(path, cwd)}` : String(tool);
+  }
+  if (SHELL_TOOLS.has(tool)) {
+    const command = commandText(args, cwd);
+    const purpose = purposeOf(args);
+    if (purpose !== "" && command !== "") return clip(purpose, MAX_TEXT_CHARS);
+    return command !== "" ? clip(command, MAX_TEXT_CHARS) : String(tool);
+  }
+  const parts = String(tool).split("__");
+  const name = parts.length >= 3 ? `${parts[1]} · ${parts.slice(2).join("__")}` : String(tool);
+  const shown = Object.entries(args)
+    .slice(0, 2)
+    .map(([key, value]) => `${key}=${shortValue(value)}`)
+    .join(" ");
+  return clip(shown ? `${name} ${shown}` : name, MAX_TEXT_CHARS);
+}
+
+/** 命令和说明之间的记号。 */
+export const DETAIL_SEPARATOR = " · ";
+
+/** Claude 给终端命令写的用途说明，空白归成一个空格；没写为空串。 */
+function purposeOf(args) {
+  return typeof args.description === "string" ? args.description.replace(/\s+/g, " ").trim() : "";
+}
+
+/**
+ * 开头那段「先进目录」：`cd 目录 && `、`cd 目录; ` 或单独一行的 `cd 目录`（目录可带引号）。后面没有别的命令时不算。
+ * 匹配到时 [1]/[2]/[3] 是目录（双引号、单引号、不带引号），[0] 是连分隔符在内的整段。
+ */
+const LEADING_CD = /^cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;|\n)\s*(?=\S)/;
+
+/**
+ * 去掉命令开头进工程目录的那一步：Claude 常在每条命令前写 `cd /工程/绝对路径 && `，它占掉大半行、却什么也没说。
+ * - 进的是工程目录本身：这一步整段去掉；
+ * - 进的是工程里的子目录：换成相对路径（`cd docs && …`），在哪个目录跑仍看得见；
+ * - 进的是工程外的目录、或不知道工程目录：照原样，不藏命令实际在哪里跑。
+ */
+function withoutProjectCd(command, cwd) {
+  const root = String(cwd ?? "").replace(/[\\/]+$/, "");
+  const found = LEADING_CD.exec(command);
+  if (root === "" || !found) return command;
+  const dir = (found[1] ?? found[2] ?? found[3]).replace(/[\\/]+$/, "");
+  const rest = command.slice(found[0].length);
+  if (dir === root) return rest;
+  const shown = shownPath(dir, root);
+  return shown === dir ? command : `cd ${shown} && ${rest}`;
+}
+
+/**
+ * 终端命令排成一行：开头进工程目录那一步去掉（见 [withoutProjectCd]），多行之间用 [LINE_BREAK] 隔开、每行首尾空白去掉；
+ * 没有命令为空串。
+ */
+function commandText(args, cwd) {
+  return withoutProjectCd(String(args.command ?? "").replace(/\r\n/g, "\n").trim(), cwd)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join(LINE_BREAK);
+}
+
+/**
+ * 跟在「做了什么」后面的补充：终端命令有用途说明时，是命令（排成一行，见 [commandText]）。其余情况没有补充，为空串。
+ * 终端放不下时先截它、至少留一截，再截说明（见 register.ts 的 `oneLine`）。
+ */
+export function detailOf(tool, input, cwd = "") {
+  if (!SHELL_TOOLS.has(tool)) return "";
+  const args = input !== null && typeof input === "object" ? input : {};
+  const command = commandText(args, cwd);
+  if (command === "" || purposeOf(args) === "") return "";
+  return clip(command, MAX_TEXT_CHARS);
+}
+
+/**
+ * 用时：一律写，行与行才一样。不到 1 秒写毫秒（85ms）；1 分钟内写秒、留一位小数（满 10 秒取整）；再长写分秒。
+ * 没记到（mod 加载前就跑完的调用，例如恢复的旧会话）时为空。
+ */
+export function formatDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 10000) return `${(ms / 1000).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+/**
+ * 这次调用做完了没有：有结果、出错、被中断才算。模型还在写参数、在等确认、排在别的调用后面、正在跑的都没做完——
+ * 只看 isRunning 会把「模型正在写命令」当成做完（2.1.352 实测：那一刻出现一行只有工具名的「⏺ Bash ✓」）。
+ */
+export function isFinished({ isRunning, isErrored, isInterrupted, output }) {
+  if (isErrored || isInterrupted) return true;
+  return !isRunning && output !== undefined;
+}
+
+/**
+ * 一次调用现在在哪一步：
+ * - `writing`：模型还在写这条命令，命令、路径还是空的——这时不画（不然先冒出一行只有「Bash」的行，命令写完才变）；
+ * - `pending`：写好了，在等确认、排队或正在跑——画一行，行尾「…」；
+ * - `done`：做完了——同一行行尾换成 ✓ / ✗ 加用时（见 [summarize]）。
+ */
+export function phaseOf(props) {
+  if (isFinished(props)) return "done";
+  // 那个工具必须有的参数还空着（终端命令的命令、读写文件的路径……）：模型还在写参数。
+  // 只看认识的工具：不认识的、参数写不出来的照常画，不能因为认不出参数就在跑的时候整行消失（LSP 的路径叫 filePath，曾经这样）。
+  const required = REQUIRED_ARG[props.tool];
+  const args = props.input !== null && typeof props.input === "object" ? props.input : {};
+  if (required && (typeof args[required] !== "string" || args[required] === "")) return "writing";
+  return "pending";
+}
+
+/** 各工具必须有的那个参数：它还空着就是模型还在写参数，见 [phaseOf]。 */
+const REQUIRED_ARG = {
+  Bash: "command",
+  PowerShell: "command",
+  Write: "file_path",
+  Edit: "file_path",
+  NotebookEdit: "notebook_path",
+  Read: "file_path",
+  Grep: "pattern",
+  Glob: "pattern",
+  LSP: "operation",
+  WebFetch: "url",
+  WebSearch: "query",
+  ToolSearch: "query",
+};
+
+/** 还没做完时行尾的记号。 */
+const PENDING = "…";
+
+/** 终端命令的结果是不是转到了后台：跑到超时被转过去为 `timedOut`，其余转过去的为 `background`，没转为 undefined。 */
+function backgroundOf(output) {
+  if (output === null || typeof output !== "object") return undefined;
+  if (typeof output.timedOutAfterMs === "number") return "timedOut";
+  return typeof output.backgroundTaskId === "string" && output.backgroundTaskId !== "" ? "background" : undefined;
+}
+
+/**
+ * 一次调用画成的那一行：
+ * - `state`：`pending` / `ok` / `failed` / `interrupted` / `background`；
+ * - `label`：做了什么；`detail`：跟在后面的补充（终端命令有说明时是命令，见 [detailOf]），没有时不带这一项；`mark`：行尾的记号，成功 ✓、失败 ✗、没做完 …、转到后台 ↗（被中断为空）；
+ *   `status`：记号后面的字（用时、改了几行、退出码、已中断、转到后台）；
+ *   失败有退出码时只写退出码（✗ 已经说了失败），没有退出码（MCP 工具出错）时写「失败」。
+ */
+export function summarize(props, durationMs, texts = DEFAULT_TEXTS, cwd = "") {
+  const { tool, input, isErrored, isInterrupted, output } = props;
+  const label = callLabel(tool, input, cwd);
+  const detail = detailOf(tool, input, cwd) || undefined;
+  const line = (rest) => ({ state: rest.state, label, detail, mark: rest.mark, status: rest.status });
+  if (isInterrupted) return line({ state: "interrupted", mark: "", status: texts.interrupted });
+  if (!isFinished(props)) return line({ state: "pending", mark: PENDING, status: "" });
+  const took = formatDuration(durationMs);
+  // 写文件、改文件行尾写改了几行（用时对它没意义）；其余写用时。
+  // 终端命令转到后台（模型要求、按了 Ctrl+B，或跑到超时自动转过去）：其实还没跑完，不打 ✓，也不写用时（那只是转过去之前的几秒）。
+  const moved = backgroundOf(output);
+  if (moved) return line({ state: "background", mark: "↗", status: moved === "timedOut" ? texts.timedOut : texts.background });
+  // 写文件、改文件说不出改了几行时（覆盖后内容没变等）退回写用时。
+  if (!isErrored) return line({ state: "ok", mark: "✓", status: (FILE_TOOLS.has(tool) && changeOf(tool, input, output)) || took });
+  const first = typeof output === "string" ? output.split("\n", 1)[0] : "";
+  const exit = /^Error: Exit code (\d+)\s*$/.exec(first);
+  const status = [exit ? fill(texts.exitCode, exit[1]) : texts.failed, took].filter(Boolean).join(" · ");
+  return line({ state: "failed", mark: "✗", status });
+}
+
+/**
+ * 合成一组里的一次调用写成什么：能折的工具同 [labelOf]；读文件写「Read 路径」，搜索写「Grep "模式"」，其余写工具名。
+ */
+export function callLabel(tool, input, cwd) {
+  if (SHELL_TOOLS.has(tool) || FILE_TOOLS.has(tool) || isMcp(tool)) return labelOf(tool, input, cwd);
+  const args = input !== null && typeof input === "object" ? input : {};
+  // 代码导航：操作名，查符号时写要查的名字，否则写文件和行号（`LSP findReferences src/a.ts:12`）。
+  if (tool === "LSP" && typeof args.operation === "string") {
+    if (args.operation === "workspaceSymbol") return `${tool} ${args.operation} ${shortValue(args.query ?? "")}`;
+    const at = typeof args.filePath === "string" ? shownPath(args.filePath, cwd) + (typeof args.line === "number" ? `:${args.line}` : "") : "";
+    return [tool, args.operation, at].filter(Boolean).join(" ");
+  }
+  if (typeof args.file_path === "string") return `${tool} ${shownPath(args.file_path, cwd)}`;
+  if (typeof args.filePath === "string") return `${tool} ${shownPath(args.filePath, cwd)}`;
+  if (typeof args.pattern === "string") return `${tool} ${shortValue(args.pattern)}`;
+  if (typeof args.path === "string") return `${tool} ${shownPath(args.path, cwd)}`;
+  if (typeof args.url === "string") return `${tool} ${clip(args.url, MAX_TEXT_CHARS)}`;
+  if (typeof args.query === "string") return `${tool} ${shortValue(args.query)}`;
+  return String(tool);
+}
+
+/**
+ * 哪几次调用连成一串，按会话记录（`$.session.messages({ as: "api" })`，按真实先后排好）算，不看屏幕上画的顺序——
+ * 会话重新打开时 Claude Code 画历史记录的顺序不是从上到下（实测 2.1.352），按画的顺序算会把一段话后面的第一次调用也画成 ├。
+ *
+ * 规则跟屏幕上看到的一致：能折的调用接到当前这一串末尾；Claude 写出的一段话、思考（屏幕上显示成行尾带「· summary」的一段）、
+ * 用户发的话、不折的调用（子任务、提问、计划）把这一串断开。只回传工具结果的那条用户消息不算断开。
+ * 用户在一轮中途插的话在屏幕上单独一行，记录里却没有（实测 2.1.352，两种格式都没有），由插件在提交时记下，
+ * 见 [breakBefore]：插话之后开始的第一次调用另起一串。
+ * 读的是这一格式「最近若干条」，它总从一条用户发的话开始，所以每次在读到的这一段里从头算，不会和更早的串混在一起。
+ */
+export function createRunLayout() {
+  const runs = new Map(); // 调用 id → 它所在的那一串（id 数组）
+  const breaks = new Set(); // 前面有用户插话、要另起一串的调用 id
+  const leadIn = (run, id) => {
+    const at = run.indexOf(id);
+    return at === 0 ? "first" : at === run.length - 1 ? "last" : "middle";
+  };
+  const blank = (value) => typeof value !== "string" || value.trim() === "";
+  return {
+    /** 按读到的这一段记录重算其中各次调用的位置；有哪次调用的开头变了（新接上来的、前一行从 └ 改成 ├）时返回 true。 */
+    apply(messages) {
+      const found = [];
+      let current = null;
+      for (const m of Array.isArray(messages) ? messages : []) {
+        const blocks = Array.isArray(m?.content) ? m.content : [];
+        if (m?.role === "user") {
+          if (!blocks.some((b) => b?.type === "tool_result")) current = null;
+          continue;
+        }
+        for (const b of blocks) {
+          if (b?.type === "text" && !blank(b.text)) current = null;
+          else if (b?.type === "thinking" && !blank(b.thinking)) current = null;
+          else if (b?.type === "tool_use") {
+            if (breaks.has(b.id)) current = null;
+            if (!isFoldable(b.name) || typeof b.id !== "string") {
+              current = null;
+              continue;
+            }
+            if (current === null) {
+              current = [];
+              found.push(current);
+            }
+            current.push(b.id);
+          }
+        }
+      }
+      let changed = false;
+      for (const run of found) {
+        for (const id of run) {
+          const before = runs.get(id);
+          if (!before || leadIn(before, id) !== leadIn(run, id)) changed = true;
+          runs.set(id, run);
+        }
+      }
+      return changed;
+    },
+    /** 这次调用前面有用户在一轮中途插的话：从它起另起一串（下次 [apply] 时生效）。只记最近这些。 */
+    breakBefore(id) {
+      breaks.add(id);
+      if (breaks.size > 500) breaks.delete(breaks.values().next().value);
+    },
+    /** 这次调用那一行开头画什么：`first`（圆点）、`middle`（├）、`last`（└）；记录里还没有它时为 undefined。 */
+    lead(id) {
+      const run = runs.get(id);
+      return run ? leadIn(run, id) : undefined;
+    },
+  };
+}

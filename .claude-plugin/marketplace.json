@@ -1,0 +1,13 @@
+{
+  "name": "imux",
+  "owner": {
+    "name": "izerui"
+  },
+  "description": "Claude Code mods from imux, usable on their own.",
+  "plugins": [
+    {
+      "name": "imux-tool-fold",
+      "source": "./"
+    }
+  ]
+}
