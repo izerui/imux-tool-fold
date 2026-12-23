@@ -10,7 +10,7 @@ A Claude Code mod that draws every tool call in the terminal as **one line**, fr
 
 - `…` while the call runs, then `✓` or `✗` with the time taken (file writes and edits show lines added and removed).
 - Calls in a row, with nothing from Claude in between, are joined with tree lines; Claude speaking starts a new group.
-- Shell commands show the description Claude wrote, then the start of the command.
+- Shell commands show the description Claude wrote in full, then as much of the command as fits. A row takes at most 80% of the terminal width.
 - Output and error text are hidden. Press **ctrl+o** (or run with `--verbose`) to see everything exactly as Claude Code draws it.
 - Only the drawing changes: what runs, what the model reads and what the transcript stores are untouched. Subagents, questions, plans and permission prompts are drawn as usual. The Claude mobile and desktop apps are unaffected.
 
