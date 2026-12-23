@@ -52,14 +52,22 @@ test('没有 imux 时折叠成一行，并按所选语言要求写命令说明',
   expect(hasGuidance(await compose($), '简体中文')).toBe(true)
 })
 
-for (const value of ['on', 'off']) {
-  test(`imux 启动的会话（IMUX_TOOL_FOLD=${value}）让位：既不折叠，也不加提示词`, { options: { language: 'zh-CN' } }, async ($, on) => {
-    fakeEnv(on, { IMUX_TOOL_FOLD: value })
-    await $.session.start(START)
-    expect(await foldedRow($)).toBe(false)
-    expect(hasGuidance(await compose($), '简体中文')).toBe(false)
-  })
-}
+test('imux 关了折叠（IMUX_TOOL_FOLD=off）：既不折叠，也不加提示词', { options: { language: 'zh-CN' } }, async ($, on) => {
+  fakeEnv(on, { IMUX_TOOL_FOLD: 'off' })
+  await $.session.start(START)
+  expect(await foldedRow($)).toBe(false)
+  expect(hasGuidance(await compose($), '简体中文')).toBe(false)
+})
+
+test('imux 开着却轮到这一份（IMUX_TOOL_FOLD=on，imux 那份被挤掉）：照常折叠、用 imux 的文案，不重复加提示词', { options: { language: 'en' } }, async ($, on) => {
+  fakeEnv(on, { IMUX_TOOL_FOLD: 'on', IMUX_TOOL_FOLD_TEXTS: '{"failed":"失败"}' })
+  await $.session.start(START)
+  expect(await foldedRow($)).toBe(true)
+  expect(hasGuidance(await compose($), '')).toBe(false)
+  const ui = await $.ui.mount({ ...BASH, props: { ...BASH.props, isErrored: true, output: 'boom' } } as any)
+  expect(await ui.find({ type: 'Text', text: /失败/ })).toBeDefined()
+  await ui.unmount()
+})
 
 test('英文不加命令说明的要求', { options: { language: 'en' } }, async ($, on) => {
   fakeEnv(on, {})

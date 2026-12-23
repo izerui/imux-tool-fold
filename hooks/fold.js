@@ -101,8 +101,8 @@ export function descriptionGuidance(language) {
 }
 
 /**
- * 译文：先取 [language] 的，再用 JSON 串 [json] 里的逐键覆盖（格式同 imux 的 `IMUX_TOOL_FOLD_TEXTS`）。独立版现在只传语言、
- * [json] 为空；保留这个参数是为了和 imux 那份的同名函数对得上，以后两边对照着改。不是 JSON、不是对象、值不是字符串的一律忽略。
+ * 译文：先取 [language] 的，再用 JSON 串 [json]（imux 的 `IMUX_TOOL_FOLD_TEXTS`，只在 imux 那份被挤掉、由这一份顶上时传）逐键覆盖。
+ * 不是 JSON、不是对象、值不是字符串的一律忽略。
  */
 export function parseTexts(json, language = "en") {
   const texts = { ...DEFAULT_TEXTS, ...(TRANSLATIONS[language]?.texts ?? {}) };

@@ -45,6 +45,7 @@ Nothing to configure. In sessions that imux starts, imux decides:
 
 - Folding on in imux: imux loads its bundled copy with `--plugin-dir`. Claude Code loads only one plugin of a name, and that copy comes first, so the installed one is not loaded in that session.
 - Folding off in imux: imux sets `IMUX_TOOL_FOLD=off`; the installed copy sees it and does nothing.
+- If the installed copy still loads first while folding is on (for example, it is deployed by your organization), it folds in imux's place, using imux's interface language.
 
 Outside imux the installed copy works as described above.
 

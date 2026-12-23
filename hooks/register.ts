@@ -12,11 +12,13 @@
 // （折叠后那一行显示的就是它）。英文不加要求。
 //
 // 和 imux 的约定（imux 是 JetBrains 插件，内置了同源同名的 imux-tool-fold，两边代码各自维护）：
-//   - imux 开着折叠时，启动 Claude Code 用 `--plugin-dir` 带上它自己的那份。同名插件只加载先到的一份，`--plugin-dir` 的先到，
-//     所以这一份（装在用户这里的）在那个会话里根本不加载，不用做任何事。
-//   - imux 关了折叠时，不带自己那份，这一份就会被加载；imux 在它启动的每个 Claude Code 会话里都设环境变量 IMUX_TOOL_FOLD
-//     （on / off），这里看到有值就什么都不做（不画、不加提示词），imux 的开关说了算。
-//   - 两边都只认这一个变量：不要再加「会话里有 imux-tool-fold 就让位」之类按插件名的判断，同名之下认出的就是自己。
+//   - imux 在它启动的每个 Claude Code 会话里设环境变量 IMUX_TOOL_FOLD：on 表示开着折叠、带上了自己那份，off 表示用户在 imux 里关了折叠。
+//   - on：imux 用 `--plugin-dir` 带上自己那份。同名插件只加载先到的一份，`--plugin-dir` 的先到，这一份通常根本不加载。
+//     万一这一份还是被加载了（例如它是组织统一下发的，排在 imux 那份前面），说明 imux 那份被挤掉了：这里照常折叠，
+//     文案用 imux 放进 IMUX_TOOL_FOLD_TEXTS 的界面语言，不再加命令说明的语言要求（imux 已经加过，再加会两条打架）。
+//   - off：这一份会被加载，看到 off 就什么都不做（不画、不加提示词），imux 的开关说了算。
+//   - 没有这个变量：不是 imux 启动的（或旧版 imux），按自己的选项工作。
+//   - 不要加「会话里有 imux-tool-fold 就让位」之类按插件名的判断：同名之下认出的就是自己。
 // 版本：mod 自己问 Claude Code 的版本（`$.session.version()`，进程内的调用，不起进程），不到 fold.js 的 MIN_ENGINE 就什么都不改。
 // plugin.json 的 engines 写的是 2.1.352：独立版多用了 prompt.compose，只在 2.1.352 上实测过；更旧的版本装不上，不会加载失败。
 // 换会话不靠事件，由 [current] 比对会话 id 自己发现。
@@ -35,20 +37,25 @@ import {
   summarize,
 } from "./fold.js";
 
-/** 这个会话是不是由 imux 管（imux 启动的，不论它开没开折叠）：读不到环境变量按不是。 */
-async function imuxOwns($) {
-  try {
-    return Boolean(await $.env.get("IMUX_TOOL_FOLD"));
-  } catch {
-    return false;
+/** imux 设的 IMUX_TOOL_FOLD（on / off），不是 imux 启动的为空串。读一次记下。 */
+let imux = null;
+
+async function imuxMode($) {
+  if (imux === null) {
+    try {
+      imux = (await $.env.get("IMUX_TOOL_FOLD")) || "";
+    } catch {
+      imux = "";
+    }
   }
+  return imux;
 }
 
 /** register 收到的选项（`userConfig`），见 plugin.json。 */
 let options = Object.create(null);
 
 /**
- * 这里要不要折叠：Claude Code 够新、且这个会话不归 imux 管。第一次问时查，之后用记下的结果。
+ * 这里要不要折叠：Claude Code 够新、且 imux 没说关（IMUX_TOOL_FOLD 不是 off）。第一次问时查，之后用记下的结果。
  * 查不到版本（接口没有、出错）按不能，照原样画。
  */
 let engine = null;
@@ -58,7 +65,7 @@ async function supported($) {
   if (engine === null) {
     engine = (async () => {
       try {
-        engineOk = engineSupported((await $.session.version())?.version) && !(await imuxOwns($));
+        engineOk = engineSupported((await $.session.version())?.version) && (await imuxMode($)) !== "off";
       } catch {
         engineOk = false;
       }
@@ -96,7 +103,11 @@ async function cwdOf($) {
 }
 
 async function textsOf($) {
-  if (texts === null) texts = parseTexts(undefined, await languageOf($));
+  if (texts === null) {
+    // imux 那份被挤掉、由这一份顶上时，用 imux 给的界面语言文案。
+    const given = (await imuxMode($)) === "on" ? await $.env.get("IMUX_TOOL_FOLD_TEXTS") : undefined;
+    texts = parseTexts(given, await languageOf($));
+  }
   return texts;
 }
 
@@ -381,10 +392,11 @@ export const register = (on, opts) => {
     return result;
   });
 
-  // 要求模型用所选语言写终端命令的用途说明：折叠后那一行显示的就是它。英文、不归这里管、版本不够时不加。
+  // 要求模型用所选语言写终端命令的用途说明：折叠后那一行显示的就是它。
+  // 英文、版本不够、imux 关了折叠时不加；imux 开着时它自己已经按界面语言加过，也不加。
   on("prompt.compose", async ($, e, next) => {
     const result = await next(e);
-    if (!(await supported($))) return result;
+    if (!(await supported($)) || (await imuxMode($)) !== "") return result;
     const text = descriptionGuidance(await languageOf($));
     if (!text || !result || !Array.isArray(result.sections)) return result;
     return { ...result, sections: [...result.sections, { id: "imux-tool-fold:description-language", text, scope: "session" }] };
