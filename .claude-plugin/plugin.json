@@ -1,6 +1,6 @@
 {
   "name": "imux-tool-fold",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Draws each tool call in the Claude Code terminal as one line from start to finish (… while running, then ✓ or ✗ with the time taken) and joins calls in a row with tree lines; output is hidden, ctrl+o shows everything as Claude Code draws it.",
   "author": {
     "name": "izerui"
