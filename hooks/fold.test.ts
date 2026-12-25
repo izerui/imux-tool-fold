@@ -33,10 +33,10 @@ async function compose($: any) {
   return $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
 }
 
-/** 那次终端命令是不是被画成了折叠的一行（命令跟在说明后面：「List files · ls」）。 */
+/** 那次终端命令是不是被折叠画出来了：说明一行，下面缩进一行只写命令本身（一段文字正好是「ls」）。 */
 async function foldedRow($: any) {
   const ui = await $.ui.mount(BASH as any)
-  const row = await ui.find({ type: 'Text', text: / · ls/ })
+  const row = await ui.find({ type: 'Text', text: /^ls$/ })
   await ui.unmount()
   return row !== undefined
 }
@@ -45,7 +45,7 @@ function hasGuidance(result: any, needle: string) {
   return (result?.sections ?? []).some((s: any) => s.id === 'imux-tool-fold:description-language' && s.text.includes(needle))
 }
 
-test('没有 imux 时折叠成一行，并按所选语言要求写命令说明', { options: { language: 'zh-CN' } }, async ($, on) => {
+test('没有 imux 时折叠显示，并按所选语言要求写命令说明', { options: { language: 'zh-CN' } }, async ($, on) => {
   fakeEnv(on, {})
   await $.session.start(START)
   expect(await foldedRow($)).toBe(true)
