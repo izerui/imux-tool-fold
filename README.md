@@ -4,7 +4,7 @@ A Claude Code mod that draws every tool call in the terminal as **one line**, fr
 
 ```
 ⏺ List the files in this directory  ✓ 50ms
-│   · ls
+│ ·  ls
 ├ Read src/main.ts  ✓ 12ms
 └ Edit src/main.ts  ✓ +3 −1
 ```
