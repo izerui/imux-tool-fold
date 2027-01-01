@@ -1,4 +1,4 @@
-// imux-tool-fold（独立版）：在 Claude Code 的终端里，把每次工具调用画成一行。
+// imux-tool-fold（独立版）：display 选 fold 保留摘要，选 hide 只在运行行显示当前调用。
 //
 // 工具调用从开始到做完始终只占一行：做了什么，行尾在跑时「…」，做完换成 ✓ / ✗ 加用时（写文件、改文件写改了几行）。
 // 终端命令写了用途说明时占两行：第一行说明，第二行缩进写命令；没写说明时命令占那一行。
@@ -29,12 +29,12 @@ import {
   createRunLayout,
   descriptionGuidance,
   engineSupported,
-  isFoldable,
   parseTexts,
   phaseOf,
   resolveLanguage,
   summarize,
 } from "./fold.js";
+import { activityTool, rowAction } from "./display.js";
 
 /** imux 设的 IMUX_TOOL_FOLD（on / off），不是 imux 启动的为空串。读一次记下。 */
 let imux = null;
@@ -58,17 +58,21 @@ let options = Object.create(null);
  * 查不到版本（接口没有、出错）按不能，照原样画。
  */
 let engine = null;
-let engineOk = false;
+let mode = "native";
 
 async function supported($) {
   if (engine === null) {
     engine = (async () => {
       try {
-        engineOk = engineSupported((await $.session.version())?.version) && (await imuxMode($)) !== "off";
+        const owner = await imuxMode($);
+        if (owner !== "off" && engineSupported((await $.session.version())?.version)) {
+          const hide = owner === "on" ? (await $.env.get("IMUX_TOOL_HIDE")) === "on" : options.display === "hide";
+          mode = hide ? "hide" : "fold";
+        }
       } catch {
-        engineOk = false;
+        mode = "native";
       }
-      return engineOk;
+      return mode !== "native";
     })();
   }
   return engine;
@@ -124,7 +128,7 @@ function durationOf(id) {
 /**
  * 插件的状态按各自的寿命分开放：
  * - 跟着会话走的（连线、读记录到哪、找过的调用、插话、工程目录）放在 [session] 里，`/resume`、`/clear` 等换会话时整个换新（见 [current]）；
- * - 跟着画面走的（是不是 ctrl+o 的完整记录）插件不记，每一行看自己身上的标记，见 [compact]；
+ * - 跟着画面走的（是不是 ctrl+o 的完整记录）插件不记，每一行看自己身上的标记，见 [rowAction]；
  * - 用时按调用 id 记在 [timings]，id 不会重复，不用分会话。
  *
  * 连着的几次调用用连线串起来：第一行圆点，后面的 ├，最后一行 └。谁和谁连成一串按会话记录算（见 fold.js 的 createRunLayout），
@@ -135,6 +139,7 @@ function newSession(id) {
   return {
     /** 这是哪个会话（`$.session.id()`）。 */
     id,
+    latest: null,
     layout: createRunLayout(),
     /** 正在读记录（同一时刻只读一次）。 */
     syncing: null,
@@ -151,6 +156,59 @@ function newSession(id) {
 }
 
 let session = newSession(undefined);
+
+// 一轮只占一个位置。新调用直接替换，旧调用晚返回也不能改写这一行。
+async function showWhileRunning($, e, next) {
+  const { tool, tool_use_id: id, agentId, requestMeta, ...input } = e;
+  if (agentId !== undefined || !activityTool(tool)) return next(e);
+  const state = await current($);
+  const call = { line: summarize({ tool, input }, undefined, undefined, state.cwd) };
+  state.latest = call;
+  $.ui.invalidate("ui.render");
+  const start = await $.clock.now();
+  let result;
+  try {
+    result = await next(e);
+    return result;
+  } finally {
+    if (state === session && state.latest === call) {
+      const elapsed = (await $.clock.now()) - start;
+      const output = result?.result ?? result?.text ?? null;
+      const isErrored = !result || result.isError || result.deny !== undefined;
+      call.line = summarize({ tool, input, output, isErrored }, elapsed, await textsOf($), state.cwd);
+      $.ui.invalidate("ui.render");
+    }
+  }
+}
+
+async function renderRow($, e, next) {
+  if (!(await supported($))) return next(e);
+  const action = rowAction(mode, e);
+  if (action === "native") return next(e);
+  const { Box, Text } = $.ui.resolve(e);
+  if (action === "empty") return h(Box, {});
+  // Spinner 在回复开始流式输出时就会离开，AbovePrompt 才能随整轮保持同一行。
+  if (action === "activity" || action === "spinner") {
+    const call = (await current($)).latest;
+    if (!call) return next(e);
+    if (action === "spinner") return h(Box, {});
+    const line = { ...call.line, label: call.line.label.replace(/\s+/g, " "), detail: undefined };
+    return callRows(Box, Text, line, { marginTop: 0 }, e.props.bodyColumns ?? rowWidth(e));
+  }
+
+  // 单次调用和 Claude Code 合成的组共用一套排版，参数还没写好时先留空。
+  const calls = e.component === "ToolGroup" ? e.props.calls : [e.props];
+  const ready = calls.filter(call => call.tool_use_id && phaseOf(call) !== "writing");
+  if (!ready.length) return h(Box, {});
+  const t = await textsOf($);
+  const dir = await cwdOf($);
+  const rows = [];
+  for (const call of ready) {
+    const id = call.tool_use_id;
+    rows.push(await draw($, e, id, summarize(call, durationOf(id), t, dir)));
+  }
+  return rows.length === 1 ? rows[0] : h(Box, { flexDirection: "column" }, ...rows);
+}
 
 /**
  * 当前会话的状态。同一个进程里换了会话（`/resume`、`/clear`、`/branch`、`/rewind` 等，它们不再发 session.start），
@@ -277,7 +335,7 @@ function connector(Text, lead) {
  * 圆点和行尾记号（✓ 绿、✗ 红、已中断黄、转到后台 ↗ 蓝，没做完灰），以及失败的退出码红色。
  * [lead] 为空时画圆点（一串的第一行），否则画这段连线。
  */
-function callRows(Box, Text, line, { lead, more }, width) {
+function callRows(Box, Text, line, { lead, more, marginTop = lead ? 0 : 1 }, width) {
   const pending = line.state === "pending";
   const bullet = lead ? connector(Text, lead) : h(Text, { color: COLORS[line.state], dimColor: pending }, BULLET);
   const tail =
@@ -290,7 +348,6 @@ function callRows(Box, Text, line, { lead, more }, width) {
           line.status ? h(Text, { color: line.state === "failed" ? "error" : ROW_COLOR }, line.status) : "",
         )
       : null;
-  const marginTop = lead ? 0 : 1;
   const head = h(
     Box,
     { flexDirection: "row", width, marginTop: line.detail ? 0 : marginTop },
@@ -315,14 +372,6 @@ async function draw($, e, id, line) {
   return callRows(Box, Text, line, await leadOf($, id), rowWidth(e));
 }
 
-/**
- * 这一处要不要画成一行：只在 Claude Code 的终端界面里，不在 ctrl+o 的完整记录（或 `--verbose`）里。
- * 每一行看自己身上的 `isExpanded`，插件不记「现在是哪种画面」：ctrl+o 期间原来的画面也在后台重画（实测 2.1.352），
- * 两个画面交替问同一行，记在插件里的画面状态一定会串。
- */
-function compact(e) {
-  return e.surface === "terminal" && e.props.isExpanded !== true;
-}
 
 /**
  * 插话后另起一串的那些调用，按会话存下来（`$.store` 跨会话、跨终端保留）：插话不在会话记录里，会话重新打开时屏幕上照样有那一行，
@@ -371,14 +420,28 @@ export const register = (on, opts) => {
   // 把插件加载好之前按原样画的历史记录换掉。
   on("session.start", async ($, e, next) => {
     const result = await next(e);
-    if (await supported($)) await sync($);
+    if (await supported($)) {
+      if (mode === "hide") {
+        await cwdOf($);
+        $.ui.invalidate("ui.render");
+      } else await sync($);
+    }
     return result;
+  });
+
+  on("turn.complete", ($, e, next) => {
+    if (e.agentId === undefined && session.latest) {
+      session.latest = null;
+      $.ui.invalidate("ui.render");
+    }
+    return next(e);
   });
 
   on("tool.call", async ($, e, next) => {
     const id = e.tool_use_id;
     // 只看 session.start 时记下的版本结果，不在这里等：调用不能因为插件慢一拍。
-    if (!id || !engineOk) return next(e);
+    if (!id || mode === "native") return next(e);
+    if (mode === "hide") return showWhileRunning($, e, next);
     const start = await $.clock.now();
     remember(id, { start });
     const state = await current($);
@@ -401,7 +464,7 @@ export const register = (on, opts) => {
   // 只认一轮正在跑时提交的（带着那一轮的 `turnId`）；空闲时提交的话开始新的一轮，记录里有，不用记。
   // 等这句话真的交进去了（返回里没有 `drop`：没被别的钩子或 Claude Code 拒收）才记，拒收的话屏幕上没有那一行。
   on("prompt.submit", async ($, e, next) => {
-    if (!engineOk) return next(e);
+    if (mode !== "fold") return next(e);
     const state = await current($);
     const result = await next(e);
     const entered = !(result && typeof result === "object" && "drop" in result && result.drop !== undefined);
@@ -419,40 +482,12 @@ export const register = (on, opts) => {
     return { ...result, sections: [...result.sections, { id: "imux-tool-fold:description-language", text, scope: "session" }] };
   });
 
-  on("ui.render", { component: "ToolUse" }, async ($, e, next) => {
-    const props = e.props;
-    const id = props.tool_use_id;
-    // 子任务、提问、计划等照原样（它们在记录里把前后的调用隔开）。
-    if (!compact(e) || !isFoldable(props.tool) || !(await supported($))) return next(e);
-    const { Box } = $.ui.resolve(e);
-    // 模型还在写命令（命令、路径还空着）：先不画，写好了再出现，不先冒一行只有「Bash」的行。
-    if (!id || phaseOf(props) === "writing") return h(Box, {});
-    const t = await textsOf($);
-    return draw($, e, id, summarize(props, durationOf(id), t, await cwdOf($)));
-  });
-
-  // Claude Code 自己合成一行的那组调用（「Called some_mcp」「Read 3 files」）：拆开，每次调用各占一行，和前后的调用串在一起。
-  // 由插件自己画，不请 Claude Code 展开：展开出来的行也标着 `isExpanded`，和完整记录里的分不开，得在插件里记画面状态（见 [compact]）。
-  // 组里夹着的别的内容（回忆起的记忆、钩子耗时等）和输出一样，在折叠时不显示，ctrl+o 看得到。
-  on("ui.render", { component: "ToolGroup" }, async ($, e, next) => {
-    const calls = Array.isArray(e.props.calls) ? e.props.calls : [];
-    if (!compact(e) || calls.length === 0 || !(await supported($))) return next(e);
-    const t = await textsOf($);
-    const dir = await cwdOf($);
-    const { Box } = $.ui.resolve(e);
-    const rows = [];
-    for (const call of calls) {
-      if (!call.tool_use_id || phaseOf(call) === "writing") continue;
-      rows.push(await draw($, e, call.tool_use_id, summarize(call, durationOf(call.tool_use_id), t, dir)));
-    }
-    if (rows.length === 0) return h(Box, {});
-    return rows.length === 1 ? rows[0] : h(Box, { flexDirection: "column" }, ...rows);
-  });
-
-  // 结果块：折叠时不画；展开时照 Claude Code 原样。
-  on("ui.render", { component: "ToolResult" }, async ($, e, next) => {
-    if (!compact(e) || !isFoldable(e.props.tool) || !(await supported($))) return next(e);
-    const { Box } = $.ui.resolve(e);
-    return h(Box, {});
-  });
+  on("ui.render", { component: "ToolProgress" }, renderRow);
+  on("ui.render", { component: "AbovePrompt" }, renderRow);
+  on("ui.render", { component: "Spinner" }, renderRow);
+  on("ui.render", { component: "AssistantMessage" }, renderRow);
+  on("ui.render", { component: "TurnDuration" }, renderRow);
+  on("ui.render", { component: "ToolUse" }, renderRow);
+  on("ui.render", { component: "ToolGroup" }, renderRow);
+  on("ui.render", { component: "ToolResult" }, renderRow);
 };

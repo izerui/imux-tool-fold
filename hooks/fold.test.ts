@@ -69,6 +69,37 @@ test('imux 开着却轮到这一份（IMUX_TOOL_FOLD=on，imux 那份被挤掉�
   await ui.unmount()
 })
 
+test('独立版选隐藏，普通视图不留命令', { options: { display: 'hide' } }, async ($, on) => {
+  fakeEnv(on, {})
+  await $.session.start(START)
+  const ui = await $.ui.mount(BASH as any)
+  expect(await ui.find({ type: 'Text', text: /List files|ls/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('隐藏时长命令不额外显示后台快捷键', { options: { display: 'hide' } }, async ($, on) => {
+  fakeEnv(on, {})
+  await $.session.start(START)
+  const ui = await $.ui.mount({
+    ...BASH, component: 'ToolProgress',
+    props: { kind: 'background_hint', tool_use_id: 'toolu_1', hint: '(ctrl+b to run in background)' }
+  } as any)
+  expect(await ui.find({ type: 'Text', text: /ctrl\+b/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('imux 的折叠优先于独立版隐藏', { options: { display: 'hide' } }, async ($, on) => {
+  fakeEnv(on, { IMUX_TOOL_FOLD: 'on', IMUX_TOOL_HIDE: 'off' })
+  await $.session.start(START)
+  expect(await foldedRow($)).toBe(true)
+})
+
+test('imux 的隐藏优先于独立版折叠', { options: { display: 'fold' } }, async ($, on) => {
+  fakeEnv(on, { IMUX_TOOL_FOLD: 'on', IMUX_TOOL_HIDE: 'on' })
+  await $.session.start(START)
+  expect(await foldedRow($)).toBe(false)
+})
+
 test('英文不加命令说明的要求', { options: { language: 'en' } }, async ($, on) => {
   fakeEnv(on, {})
   await $.session.start(START)

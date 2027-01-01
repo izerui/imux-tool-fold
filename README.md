@@ -1,6 +1,6 @@
 # imux-tool-fold
 
-A Claude Code mod that draws every tool call in the terminal as **one line**, from start to finish. A shell command that comes with a description gets a second, indented line for the command.
+A Claude Code mod that lets you fold or hide tool calls in the terminal. In the default **fold** mode, a shell command with a description gets a second, indented line for the command.
 
 ```
 ⏺ List the files in this directory  ✓ 50ms
@@ -29,6 +29,12 @@ Answer `y` to add the marketplace, then pick a scope (user scope folds in every 
 
 Requires **Claude Code 2.1.352 or later**.
 
+## Display
+
+In `/config`, search for `imux` and set **Tool call display · imux-tool-fold** to `hide`. The first line of the folded summary stays above the prompt. It updates in place with `✓` or `✗` and the duration, or line counts for file changes. Commands moved to the background show `↗`. Each new call replaces the previous one as soon as it starts, even if an earlier call finishes later. The line stays visible while Claude writes the reply and clears when the turn ends or is interrupted.
+
+Tool output, reasoning summaries and the final timing line stay out of the conversation. Questions, permission prompts and ordinary replies remain visible. Press **Ctrl+O** for tool details. Switch back to `fold` to keep summaries. Reopen the session to apply the setting.
+
 ## Language
 
 `/config` → **imux-tool-fold.language**: `auto` (default), `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `de`, `es`, `fr`, `pt-BR`, `ru`.
@@ -46,7 +52,7 @@ Nothing to configure. In sessions that imux starts, imux decides:
 
 - Folding on in imux: imux loads its bundled copy with `--plugin-dir`. Claude Code loads only one plugin of a name, and that copy comes first, so the installed one is not loaded in that session.
 - Folding off in imux: imux sets `IMUX_TOOL_FOLD=off`; the installed copy sees it and does nothing.
-- If the installed copy still loads first while folding is on (for example, it is deployed by your organization), it folds in imux's place, using imux's interface language.
+- If the installed copy loads first, it uses imux's interface language and display setting (`IMUX_TOOL_HIDE=on` for hide).
 
 Outside imux the installed copy works as described above.
 

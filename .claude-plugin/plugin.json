@@ -1,7 +1,7 @@
 {
   "name": "imux-tool-fold",
-  "version": "1.0.9",
-  "description": "Draws each tool call in the Claude Code terminal as one line from start to finish (… while running, then ✓ or ✗ with the time taken; a shell command with a description gets the command indented on a second line) and joins calls in a row with tree lines; output is hidden, ctrl+o shows everything as Claude Code draws it.",
+  "version": "1.1.0",
+  "description": "Fold tool calls into summaries or keep the latest call above the prompt until the turn ends. Press Ctrl+O for tool details.",
   "author": {
     "name": "izerui"
   },
@@ -12,6 +12,13 @@
     "claude-code": ">=2.1.352"
   },
   "userConfig": {
+    "display": {
+      "type": "string",
+      "title": "Tool call display",
+      "description": "Fold keeps summaries. Hide keeps the latest call on one line until the next call replaces it or the turn ends.",
+      "default": "fold",
+      "options": ["fold", "hide"]
+    },
     "language": {
       "type": "string",
       "title": "Language",
