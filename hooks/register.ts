@@ -187,13 +187,12 @@ async function renderRow($, e, next) {
   if (action === "native") return next(e);
   const { Box, Text } = $.ui.resolve(e);
   if (action === "empty") return h(Box, {});
-  // Spinner 在回复开始流式输出时就会离开，AbovePrompt 才能随整轮保持同一行。
+  // 活动行占用 AbovePrompt 时让原生 Spinner 让位。
   if (action === "activity" || action === "spinner") {
     const call = (await current($)).latest;
     if (!call) return next(e);
     if (action === "spinner") return h(Box, {});
-    const line = { ...call.line, label: call.line.label.replace(/\s+/g, " "), detail: undefined };
-    return callRows(Box, Text, line, { marginTop: 0 }, e.props.bodyColumns ?? rowWidth(e));
+    return callRows(Box, Text, { ...call.line, detail: undefined }, { marginTop: 0 }, rowWidth(e, e.props.bodyColumns));
   }
 
   // 单次调用和 Claude Code 合成的组共用一套排版，参数还没写好时先留空。
@@ -309,9 +308,10 @@ const ROW_SHARE = 0.95;
  * 不给 Box 写 `width: "80%"`：Claude Code 的排版按装这一行的那个框算百分比，那个框又按内容定宽，
  * 结果一行只剩半截（真机：90 格的终端里一行只画到 47 格）。所以按格数算好再写死。
  */
-function rowWidth(e) {
+function rowWidth(e, available) {
   const columns = e.viewport?.columns;
-  return typeof columns === "number" && columns > 0 ? Math.floor(columns * ROW_SHARE) : undefined;
+  if (typeof columns !== "number" || columns <= 0) return available;
+  return Math.min(available ?? columns, Math.floor(columns * ROW_SHARE));
 }
 
 /**
@@ -352,7 +352,7 @@ function callRows(Box, Text, line, { lead, more, marginTop = lead ? 0 : 1 }, wid
     Box,
     { flexDirection: "row", width, marginTop: line.detail ? 0 : marginTop },
     h(Box, { flexShrink: 0 }, bullet),
-    h(Box, { flexShrink: 1 }, h(Text, { color: ROW_COLOR, wrap: "truncate-end" }, line.label)),
+    h(Box, { flexShrink: 1 }, h(Text, { color: ROW_COLOR, wrap: "truncate-end" }, line.label.replace(/[\r\n\t]+/g, " "))),
     tail ? h(Box, { flexShrink: 0 }, tail) : null,
   );
   if (!line.detail) return head;
@@ -414,6 +414,28 @@ async function saveBreak($, sessionId, id) {
   }
 }
 
+function clearActivity($) {
+  if (!session.latest) return;
+  session.latest = null;
+  $.ui.invalidate("ui.render");
+}
+
+// AssistantMessage 在整段写完后才渲染。直接在主会话交出第一段正文前清行。
+async function* onStep($, e, next) {
+  const stream = next(e);
+  if (!session.latest || e.agentId !== undefined) return yield* stream;
+  try {
+    while (true) {
+      const part = await stream.next();
+      if (part.done) return part.value;
+      if (part.value.kind === "text" && part.value.text) clearActivity($);
+      yield part.value;
+    }
+  } finally {
+    await stream.return?.();
+  }
+}
+
 export const register = (on, opts) => {
   options = opts ?? {};
   // 进程里第一个会话开始（包括带着 --resume 打开）：查一次版本；能折叠就读一遍记录，算好连线后重画，
@@ -429,11 +451,9 @@ export const register = (on, opts) => {
     return result;
   });
 
+  on("turn.step", onStep);
   on("turn.complete", ($, e, next) => {
-    if (e.agentId === undefined && session.latest) {
-      session.latest = null;
-      $.ui.invalidate("ui.render");
-    }
+    if (e.agentId === undefined) clearActivity($);
     return next(e);
   });
 

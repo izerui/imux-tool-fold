@@ -31,7 +31,9 @@ Requires **Claude Code 2.1.352 or later**.
 
 ## Display
 
-In `/config`, search for `imux` and set **Tool call display · imux-tool-fold** to `hide`. The first line of the folded summary stays above the prompt. It updates in place with `✓` or `✗` and the duration, or line counts for file changes. Commands moved to the background show `↗`. Each new call replaces the previous one as soon as it starts, even if an earlier call finishes later. The line stays visible while Claude writes the reply and clears when the turn ends or is interrupted.
+In `/config`, search for `imux` and set **Tool call display · imux-tool-fold** to `hide`. The first line of the folded summary stays above the prompt. It updates in place with `✓` or `✗` and the duration, or line counts for file changes. Commands moved to the background show `↗`. Each new call replaces the previous one as soon as it starts, even if an earlier call finishes later. The line clears before Claude starts writing ordinary text, including progress messages, or when the turn ends or is interrupted.
+
+Shell commands without a description show the command and its arguments, including spaces inside quotes. Subagent calls show the task description when available.
 
 Tool output, reasoning summaries and the final timing line stay out of the conversation. Questions, permission prompts and ordinary replies remain visible. Press **Ctrl+O** for tool details. Switch back to `fold` to keep summaries. Reopen the session to apply the setting.
 

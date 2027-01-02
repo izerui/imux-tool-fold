@@ -1,7 +1,7 @@
 {
   "name": "imux-tool-fold",
-  "version": "1.1.0",
-  "description": "Fold tool calls into summaries or keep the latest call above the prompt until the turn ends. Press Ctrl+O for tool details.",
+  "version": "1.1.1",
+  "description": "Fold tool calls into summaries or show the latest call above the prompt until Claude starts writing. Press Ctrl+O for tool details.",
   "author": {
     "name": "izerui"
   },
@@ -15,7 +15,7 @@
     "display": {
       "type": "string",
       "title": "Tool call display",
-      "description": "Fold keeps summaries. Hide keeps the latest call on one line until the next call replaces it or the turn ends.",
+      "description": "Fold keeps summaries. Hide shows the latest call on one line until the next call replaces it or Claude starts writing.",
       "default": "fold",
       "options": ["fold", "hide"]
     },
